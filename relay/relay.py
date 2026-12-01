@@ -256,20 +256,39 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def _passthrough(self, path, headers, body):
-        started = time.time()
-        conn = upstream_connection(ARGS.timeout)
-        try:
-            conn.request(self.command, path, body=body or None, headers=headers)
-            resp = conn.getresponse()
-            data = resp.read()
-            self._send_simple(resp.status, dict(resp.getheaders()), data)
-            log(f"[{self.client_address[1]}] {self.command} {path} -> {resp.status} "
-                f"{len(data)}B in {time.time() - started:.1f}s")
-        except Exception as exc:  # noqa: BLE001
-            log(f"[{self.client_address[1]}] {self.command} {path} -> error {exc!r}")
-            self._send_simple(502, {"Content-Type": "text/plain"}, f"relay: {exc}\n".encode())
-        finally:
-            conn.close()
+        if self.command == "GET" and urlsplit(path).path.endswith("/models") and ARGS.models_ttl > 0:
+            self._cached_models(path, headers)
+            return
+        result = fetch(self.command, path, headers, body, self.client_address[1])
+        if result is None:
+            self._send_simple(502, {"Content-Type": "text/plain"}, b"relay: upstream error\n")
+        else:
+            self._send_simple(*result)
+
+    def _cached_models(self, path, headers):
+        # Codex refetches the ~850 KB catalog on every start and turn and gives up after 5 s;
+        # serve the last good copy at once and refresh it in the background.
+        key = (path, headers.get("Authorization", ""))
+        with MODELS_LOCK:
+            hit = MODELS_CACHE.get(key)
+            refresh = (hit is not None and time.monotonic() - hit[0] > ARGS.models_ttl
+                       and key not in MODELS_REFRESHING)
+            if refresh:
+                MODELS_REFRESHING.add(key)
+        if refresh:
+            threading.Thread(target=refresh_models, args=(key, path, headers), daemon=True).start()
+        if hit is not None:
+            log(f"[{self.client_address[1]}] GET {path} -> cached {len(hit[1][2])}B")
+            self._send_simple(*hit[1])
+            return
+        result = fetch("GET", path, headers, b"", self.client_address[1])
+        if result is None:
+            self._send_simple(502, {"Content-Type": "text/plain"}, b"relay: upstream error\n")
+            return
+        if result[0] == 200:
+            with MODELS_LOCK:
+                MODELS_CACHE[key] = (time.monotonic(), result)
+        self._send_simple(*result)
 
     def _stream_back(self, result, response, port):
         tail = SSETail()
@@ -329,6 +348,39 @@ class LoopbackServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+MODELS_CACHE = {}  # (path, Authorization) -> (monotonic fetch time, (status, headers, body))
+MODELS_REFRESHING = set()
+MODELS_LOCK = threading.Lock()
+
+
+def fetch(method, path, headers, body, port):
+    """One non-retried upstream request; returns (status, headers, body) or None on error."""
+    started = time.time()
+    conn = upstream_connection(ARGS.timeout)
+    try:
+        conn.request(method, path, body=body or None, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        log(f"[{port}] {method} {path} -> {resp.status} {len(data)}B in {time.time() - started:.1f}s")
+        return resp.status, dict(resp.getheaders()), data
+    except Exception as exc:  # noqa: BLE001
+        log(f"[{port}] {method} {path} -> error {exc!r}")
+        return None
+    finally:
+        conn.close()
+
+
+def refresh_models(key, path, headers):
+    try:
+        result = fetch("GET", path, headers, b"", "models-refresh")
+        if result is not None and result[0] == 200:
+            with MODELS_LOCK:
+                MODELS_CACHE[key] = (time.monotonic(), result)
+    finally:
+        with MODELS_LOCK:
+            MODELS_REFRESHING.discard(key)
+
+
 def parse_upstream(value):
     parsed = urlsplit(value if "://" in value else "https://" + value)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -358,6 +410,9 @@ def main():
     p.add_argument("--forward-late-overload", action="store_true",
                    help="forward an overload that arrives after streaming starts instead of dropping "
                         "the connection; for clients whose stream retries are off")
+    p.add_argument("--models-ttl", type=float, default=300.0,
+                   help="serve GET .../models from memory, refreshing in the background after this "
+                        "many seconds; 0 turns the cache off")
     ARGS = p.parse_args()
     positive = (ARGS.max_attempts, ARGS.total_budget, ARGS.commit_deadline, ARGS.timeout)
     if not 0 < ARGS.port < 65536 or min(positive) <= 0 or min(ARGS.backoff_base, ARGS.backoff_max) < 0:
