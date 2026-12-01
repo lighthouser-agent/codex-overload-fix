@@ -262,6 +262,38 @@ class RelayTests(unittest.TestCase):
             self.assertEqual(relay.request(path="/responses/compact")[0], 503)
             self.assertEqual(len(relay.server.requests), 1)
 
+    def test_models_catalog_is_served_from_memory_per_auth(self):
+        catalog = (200, {"Content-Type": "application/json", "ETag": "W/1"}, [b'{"models":[]}'])
+        with Relay([(503, {}, [b"busy"]), catalog]) as relay:
+            get = lambda auth="Bearer a": relay.request(b"", "/models?client_version=1", {"Authorization": auth}, "GET")
+            self.assertEqual(get()[0], 503)
+            for _ in range(2):
+                status, headers, body = get()
+                self.assertEqual((status, body, headers.get("ETag")), (200, b'{"models":[]}', "W/1"))
+            self.assertEqual(len(relay.server.requests), 2)
+            self.assertEqual(get("Bearer b")[::2], (200, b'{"models":[]}'))
+            self.assertEqual(len(relay.server.requests), 3)
+
+    def test_stale_models_catalog_is_served_while_refreshing(self):
+        old = (200, {}, [b'{"v":1}'])
+        new = (200, {}, [b'{"v":2}'])
+        with Relay([old, new], "--models-ttl", "0.2") as relay:
+            get = lambda: relay.request(b"", "/models", method="GET")[2]
+            self.assertEqual(get(), b'{"v":1}')
+            time.sleep(0.3)
+            self.assertEqual(get(), b'{"v":1}')
+            deadline = time.monotonic() + 3
+            while get() != b'{"v":2}' and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(get(), b'{"v":2}')
+            self.assertEqual(len(relay.server.requests), 2)
+
+    def test_models_cache_can_be_turned_off(self):
+        with Relay([(200, {}, [b"{}"])], "--models-ttl", "0") as relay:
+            relay.request(b"", "/models", method="GET")
+            relay.request(b"", "/models", method="GET")
+            self.assertEqual(len(relay.server.requests), 2)
+
     def test_fragmented_stream_and_exhausted_overload_are_transparent(self):
         with Relay([sse(*(bytes([byte]) for byte in OVERLOAD))]) as relay:
             self.assertEqual(relay.request()[::2], (200, OVERLOAD))

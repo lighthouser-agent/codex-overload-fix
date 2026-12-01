@@ -70,6 +70,8 @@ class FakeUpstream(BaseHTTPRequestHandler):
             server.disconnected.set()
         self.close_connection = True
 
+    do_GET = do_POST
+
 
 def sse(*chunks):
     return 200, {"Content-Type": "text/event-stream"}, chunks
@@ -120,11 +122,12 @@ class Relay:
                 time.sleep(0.02)
         raise TimeoutError("relay did not listen; output: " + self.output.read_text(errors="replace")[-2000:])
 
-    def request(self, body=b'{"model":"test-model","stream":true}', path="/responses", headers=None):
+    def request(self, body=b'{"model":"test-model","stream":true}', path="/responses", headers=None,
+                method="POST"):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         supplied = {"Content-Type": "application/json", "Authorization": "Bearer dummy-secret"}
         supplied.update(headers or {})
-        connection.request("POST", path, body=body, headers=supplied)
+        connection.request(method, path, body=body, headers=supplied)
         response = connection.getresponse()
         result = response.status, dict(response.getheaders()), response.read()
         connection.close()
